@@ -51,6 +51,10 @@ _state: dict[str, object] = {"base": None, "i2v": None, "active_tf": None}
 _lock = threading.Lock()
 
 
+def _log(msg: str) -> None:
+    print(f"[ui] {msg}", flush=True)
+
+
 def _device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -176,6 +180,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
         torch.cuda.empty_cache()
 
     null_clone = True  # runner default (refiner_no_null_cond_clone_zero unset)
+    _log("refiner: encoding text conditions")
     cond_cache = runner._cache_prompt_conditions(
         pipe, prompt, negative, device=device, null_cond_clone_zero=null_clone
     )
@@ -200,11 +205,19 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
     )
     if cond_latent is not None:
         call["cond_latent"] = cond_latent
+    try:
+        pipe.set_progress_bar_config(disable=False, desc="refiner denoise")
+    except Exception:
+        pass
+    _log(f"refiner pass start: {int(r_w)}x{int(r_h)} frames={int(meta['sample_frame'])} steps={int(r_steps)}")
+    _t = time.time()
     with torch.no_grad():
         result = pipe(**call)
+    _log(f"refiner pass done in {time.time() - _t:.1f}s")
     frames = runner._extract_frames(result)
     out = OUTPUT_DIR / f"{Path(base_output).stem}_refined.mp4"
     runner._save_frames(frames, mode, out, int(fps))
+    _log(f"saved refined -> {out}")
     return str(out)
 
 
@@ -212,7 +225,7 @@ def generate(
     mode, prompt_text, image, height, width, duration, fps,
     steps, guidance, shift, seed, negative, batch_cfg,
     refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
-    progress=gr.Progress(track_tqdm=False),
+    progress=gr.Progress(track_tqdm=True),
 ):
     progress(0.0, desc="Loading model (first run loads ~60GB, can take minutes)…")
     prompt = _resolve_prompt(prompt_text)
@@ -251,8 +264,15 @@ def generate(
         pipe = _ensure_base()
 
     progress(0.25, desc=f"Base pass ({mode}, {num_frames} frame(s), {steps} steps)…")
+    try:
+        pipe.set_progress_bar_config(disable=False, desc=f"{mode} base denoise")
+    except Exception:
+        pass
+    _log(f"base pass start: {mode} {width}x{height} frames={num_frames} steps={steps} seed={seed}")
+    _t0 = time.time()
     with torch.no_grad():
         result = pipe(**call)
+    _log(f"base pass done in {time.time() - _t0:.1f}s")
     frames = runner._extract_frames(result)
 
     if mode == "t2i":
@@ -272,7 +292,10 @@ def generate(
 
     # --- refiner pass (swap in the REFINER transformer, ~60GB disk load) ---
     progress(0.55, desc="Swapping in refiner transformer (~60GB load)…")
+    _log("swapping transformer base -> refiner (~60GB disk load)")
+    _ts = time.time()
     _activate_transformer("refiner")
+    _log(f"refiner transformer resident in {time.time() - _ts:.1f}s")
     progress(0.7, desc=f"Refiner pass ({int(r_w)}x{int(r_h)}, {int(r_steps)} steps)…")
     refined = _run_refiner(
         base_out, mode, prompt, neg, image_path, height, width,
