@@ -64,15 +64,17 @@ minutes) and stays warm in VRAM for subsequent runs. Outputs also land in
 > for the 1080p refiner pass. Turn it off only if you have headroom and want the
 > last bit of speed.
 
-> **Speed knobs:** **Batch CFG** (off by default) batches the two classifier-free-
-> guidance passes (~2× faster) but roughly doubles denoise activation memory — fine
-> for t2i / short low-res clips, but it OOMs full video on a 96GB card, so leave it
-> off there.
-> **torch.compile transformer** is experimental: the first run traces (slow) and
-> changing resolution/duration can re-trigger it; it may not help this MoE.
-> **FlashAttention-3 is deliberately not used** — the DiT already runs on
-> PyTorch's native-flash SDPA (`DIFFUSERS_ATTN_BACKEND=_native_flash`), and FA3
-> targets Hopper / datacenter Blackwell (sm_100), not the sm_120 RTX 6000 Pro.
+> **Speed knobs:** **torch.compile transformer** is experimental: the first run
+> traces (slow) and changing resolution/duration can re-trigger it; it may not help
+> this MoE.
+>
+> **No Batch CFG / FlashAttention-3.** The DiT's batched-CFG path packs the
+> cond+uncond sequences into a var-length batch that calls
+> `flash_attn_varlen_func` (FlashAttention-3). FA3 targets Hopper / datacenter
+> Blackwell (sm_100), **not** the sm_120 RTX 6000 Pro, so it can't be installed —
+> which means batch-CFG is unavailable here and is disabled. The normal path runs
+> two sequential CFG passes on PyTorch's native-flash SDPA
+> (`DIFFUSERS_ATTN_BACKEND=_native_flash`), which needs no FA3.
 
 > The image-to-video pipeline shares the already-loaded weights, so all three
 > modes run without reloading.

@@ -220,7 +220,7 @@ def _attach_text_encoder(te):
 
 def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w,
                  r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
-                 seed, fps, batch_cfg, offload=True):
+                 seed, fps, offload=True):
     """Second pass: re-encode the base video, renoise to t_thresh, denoise at high res.
 
     Assumes the *refiner* transformer is already resident on the base pipe.
@@ -276,7 +276,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
         generator=gen,
         latents=init_latent,
         output_type="np",
-        batch_cfg=bool(batch_cfg),
+        batch_cfg=False,  # needs FA3 (unavailable on sm_120)
         null_cond_clone_zero=null_clone,
         offload_vae_during_denoise=bool(offload),
         **runner._condition_call_kwargs(cond_cache, device),
@@ -304,7 +304,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
 
 def generate(
     mode, prompt_text, image, height, width, duration, fps,
-    steps, guidance, shift, seed, negative, batch_cfg, offload, compile_tf,
+    steps, guidance, shift, seed, negative, offload, compile_tf,
     refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
     progress=gr.Progress(track_tqdm=True),
 ):
@@ -333,7 +333,7 @@ def generate(
         prompt=prompt, negative_prompt=neg, height=height, width=width,
         num_frames=num_frames, num_inference_steps=int(steps),
         guidance_scale=float(guidance), shift=float(shift),
-        generator=generator, output_type="np", batch_cfg=bool(batch_cfg),
+        generator=generator, output_type="np", batch_cfg=False,  # needs FA3 (unavailable on sm_120)
     )
 
     image_path = None
@@ -404,7 +404,7 @@ def generate(
     refined = _run_refiner(
         base_out, mode, prompt, neg, image_path, height, width,
         r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
-        seed, fps, batch_cfg, offload=True,
+        seed, fps, offload=True,
     )
     return None, refined
 
@@ -440,10 +440,6 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
             guidance = gr.Slider(1.0, 10.0, value=3.0, step=0.5, label="Guidance scale")
             shift = gr.Slider(1.0, 12.0, value=3.0, step=0.5, label="Shift")
             seed = gr.Number(value=42, label="Seed", precision=0)
-            batch_cfg = gr.Checkbox(
-                value=False,
-                label="Batch CFG (~2x faster but ~doubles denoise VRAM — OK for t2i/short, OOMs video on 96GB)",
-            )
             offload = gr.Checkbox(
                 value=True,
                 label="Offload text-encoder + VAE to CPU (frees ~10GB; recommended)",
@@ -480,7 +476,7 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
     run.click(
         generate,
         inputs=[mode, prompt_text, image, height, width, duration, fps,
-                steps, guidance, shift, seed, negative, batch_cfg, offload, compile_tf,
+                steps, guidance, shift, seed, negative, offload, compile_tf,
                 refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail],
         outputs=[out_image, out_video],
         concurrency_limit=1,  # one generation at a time (single GPU)
