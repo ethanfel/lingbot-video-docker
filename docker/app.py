@@ -144,9 +144,38 @@ def _resolve_prompt(text: str) -> str:
     return text
 
 
+def _encode_conditions(pipe, mode, prompt, negative, image_pil, height, width, device):
+    """Encode text (+ image for ti2v) with the text-encoder on GPU, then park it on CPU.
+
+    Lets the ~40-step denoise run without the ~9GB text-encoder resident. Returns
+    (cond_cache_cpu, image_tensor_cpu_or_None).
+    """
+    te = getattr(pipe, "text_encoder", None)
+    if te is not None:
+        te.to(device)
+    try:
+        if mode == "ti2v":
+            return runner._cache_ti2v_prompt_conditions(
+                pipe, prompt, negative, image_pil,
+                height=int(height), width=int(width),
+                device=device, null_cond_clone_zero=False,
+            )  # (cache, pixel_cpu)
+        cache = runner._cache_prompt_conditions(
+            pipe, prompt, negative, device=device, null_cond_clone_zero=False
+        )
+        return cache, None
+    finally:
+        if te is not None:
+            te.to("cpu")
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            _log("offload: text-encoder parked on CPU")
+
+
 def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w,
                  r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
-                 seed, fps, batch_cfg):
+                 seed, fps, batch_cfg, offload=True):
     """Second pass: re-encode the base video, renoise to t_thresh, denoise at high res.
 
     Assumes the *refiner* transformer is already resident on the base pipe.
@@ -181,9 +210,18 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
 
     null_clone = True  # runner default (refiner_no_null_cond_clone_zero unset)
     _log("refiner: encoding text conditions")
+    te = getattr(pipe, "text_encoder", None)
+    if te is not None:
+        te.to(device)
     cond_cache = runner._cache_prompt_conditions(
         pipe, prompt, negative, device=device, null_cond_clone_zero=null_clone
     )
+    if te is not None and offload:
+        te.to("cpu")
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        _log("offload: text-encoder parked on CPU (refiner)")
     call = dict(
         prompt=prompt,
         negative_prompt=negative,
@@ -200,7 +238,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
         output_type="np",
         batch_cfg=bool(batch_cfg),
         null_cond_clone_zero=null_clone,
-        offload_vae_during_denoise=False,
+        offload_vae_during_denoise=bool(offload),
         **runner._condition_call_kwargs(cond_cache, device),
     )
     if cond_latent is not None:
@@ -223,7 +261,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
 
 def generate(
     mode, prompt_text, image, height, width, duration, fps,
-    steps, guidance, shift, seed, negative, batch_cfg,
+    steps, guidance, shift, seed, negative, batch_cfg, offload,
     refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
     progress=gr.Progress(track_tqdm=True),
 ):
@@ -263,6 +301,20 @@ def generate(
     else:
         pipe = _ensure_base()
 
+    # Offload: encode the prompt with the text-encoder, then park it (and the VAE)
+    # on CPU so the denoise runs without them resident (~10GB freed).
+    if offload:
+        cond_cache, img_tensor_cpu = _encode_conditions(
+            pipe, mode, prompt, neg,
+            (img if mode == "ti2v" else None), height, width, _device(),
+        )
+        call.update(runner._condition_call_kwargs(cond_cache, _device()))
+        call["offload_vae_during_denoise"] = True
+        if mode == "ti2v" and img_tensor_cpu is not None:
+            call["image_tensor"] = img_tensor_cpu.to(_device())
+    elif getattr(pipe, "text_encoder", None) is not None:
+        pipe.text_encoder.to(_device())
+
     progress(0.25, desc=f"Base pass ({mode}, {num_frames} frame(s), {steps} steps)…")
     try:
         pipe.set_progress_bar_config(disable=False, desc=f"{mode} base denoise")
@@ -300,7 +352,7 @@ def generate(
     refined = _run_refiner(
         base_out, mode, prompt, neg, image_path, height, width,
         r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
-        seed, fps, batch_cfg,
+        seed, fps, batch_cfg, offload=True,
     )
     return None, refined
 
@@ -337,6 +389,10 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
             shift = gr.Slider(1.0, 12.0, value=3.0, step=0.5, label="Shift")
             seed = gr.Number(value=42, label="Seed", precision=0)
             batch_cfg = gr.Checkbox(value=False, label="Batch CFG (faster, less-tested here)")
+            offload = gr.Checkbox(
+                value=True,
+                label="Offload text-encoder + VAE to CPU (frees ~10GB; recommended)",
+            )
 
     with gr.Accordion("Two-stage refiner (base → high-res second pass)", open=False):
         gr.Markdown(
@@ -365,7 +421,7 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
     run.click(
         generate,
         inputs=[mode, prompt_text, image, height, width, duration, fps,
-                steps, guidance, shift, seed, negative, batch_cfg,
+                steps, guidance, shift, seed, negative, batch_cfg, offload,
                 refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail],
         outputs=[out_image, out_video],
         concurrency_limit=1,  # one generation at a time (single GPU)

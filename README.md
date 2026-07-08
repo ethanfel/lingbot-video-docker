@@ -58,6 +58,12 @@ prompt *or* paste a `prompt.json` caption, set size/duration/steps, and hit
 minutes) and stays warm in VRAM for subsequent runs. Outputs also land in
 `./work/outputs`.
 
+> **VRAM:** the base pass can peak near ~90GB. The **"Offload text-encoder + VAE
+> to CPU"** toggle (on by default) encodes the prompt, then parks the ~9GB text
+> encoder + the VAE on CPU during the denoise loop, freeing ~10GB. It's forced on
+> for the 1080p refiner pass. Turn it off only if you have headroom and want the
+> last bit of speed.
+
 > The image-to-video pipeline shares the already-loaded weights, so all three
 > modes run without reloading.
 
