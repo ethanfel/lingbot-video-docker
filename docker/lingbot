@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Thin wrapper around LingBot-Video's scripts/inference.py.
+# Mirrors the official single-GPU MoE run scripts (bf16 transformer/text-encoder,
+# fp32 vae, batched CFG) and fills in sensible defaults for anything you omit.
+#
+# Usage:
+#   lingbot t2i  [inference.py args...]
+#   lingbot t2v  [inference.py args...]
+#   lingbot ti2v --image /work/first_frame.png [inference.py args...]
+#   lingbot raw  <inference.py args...>          # no defaults injected
+#   lingbot shell                                # drop into a shell in the repo
+#
+# Handy env overrides: MODEL_DIR BACKEND HEIGHT WIDTH OUTPUT_DIR
+set -euo pipefail
+
+: "${MODEL_DIR:=/models/lingbot-video-moe-30b-a3b}"
+: "${OUTPUT_DIR:=/work/outputs}"
+: "${BACKEND:=diffusers}"
+: "${HEIGHT:=480}"
+: "${WIDTH:=832}"
+REPO_DIR=/opt/lingbot-video
+
+export PYTHONPATH="${REPO_DIR}:${REPO_DIR}/rewriter:${PYTHONPATH:-}"
+export DIFFUSERS_ATTN_BACKEND="${DIFFUSERS_ATTN_BACKEND:-_native_flash}"
+export LINGBOT_MOE_PAD_BACKEND="${LINGBOT_MOE_PAD_BACKEND:-vectorized}"
+export LINGBOT_MOE_EXPERT_BACKEND="${LINGBOT_MOE_EXPERT_BACKEND:-grouped_mm}"
+[[ -d /usr/local/cuda/compat ]] && export LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}"
+
+cd "$REPO_DIR"
+
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# has_flag <flag> <args...>  -> true if --flag or --flag=... is present
+has_flag() {
+  local f="$1"; shift
+  local a
+  for a in "$@"; do
+    [[ "$a" == "$f" || "$a" == "$f="* ]] && return 0
+  done
+  return 1
+}
+
+run_mode() {
+  local mode="$1"; shift
+  local ext="mp4"; [[ "$mode" == "t2i" ]] && ext="png"
+  local args=("$@")
+
+  if ! has_flag --prompt_json "${args[@]}" && ! has_flag --prompt "${args[@]}"; then
+    local ex="assets/cases/${mode}/example_1/prompt.json"
+    args+=(--prompt_json "$ex")
+    echo "[lingbot] no --prompt/--prompt_json given; using example $ex" >&2
+  fi
+  if ! has_flag --height "${args[@]}"; then args+=(--height "$HEIGHT"); fi
+  if ! has_flag --width  "${args[@]}"; then args+=(--width  "$WIDTH");  fi
+  if ! has_flag --output "${args[@]}"; then
+    mkdir -p "$OUTPUT_DIR"
+    local out="$OUTPUT_DIR/${mode}.${ext}"
+    args+=(--output "$out")
+    echo "[lingbot] no --output given; writing to $out" >&2
+  fi
+
+  if [[ ! -f "$MODEL_DIR/model_index.json" ]]; then
+    echo "[lingbot] ERROR: no model found at $MODEL_DIR (model_index.json missing)." >&2
+    echo "[lingbot]        start the container with AUTO_DOWNLOAD=1 or run: lingbot download" >&2
+    exit 3
+  fi
+
+  set -x
+  exec python scripts/inference.py \
+    --backend "$BACKEND" \
+    --model_dir "$MODEL_DIR" \
+    --mode "$mode" \
+    --transformer_dtype bf16 \
+    --text_encoder_dtype bf16 \
+    --vae_dtype fp32 \
+    --batch_cfg \
+    "${args[@]}"
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  t2i|t2v|ti2v) run_mode "$cmd" "$@" ;;
+  raw)          exec python scripts/inference.py "$@" ;;
+  download)     exec "$(command -v hf || command -v huggingface-cli)" \
+                  download "${MODEL_REPO:-robbyant/lingbot-video-moe-30b-a3b}" \
+                  --local-dir "$MODEL_DIR" ${HF_TOKEN:+--token "$HF_TOKEN"} ;;
+  shell|bash)   exec bash ;;
+  help|-h|--help) usage ;;
+  *) echo "[lingbot] unknown command: $cmd" >&2; usage; exit 2 ;;
+esac

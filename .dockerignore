@@ -1,0 +1,7 @@
+models/
+work/
+.env
+.git/
+*.mp4
+*.png
+README.md
