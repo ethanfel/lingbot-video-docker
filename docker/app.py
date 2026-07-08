@@ -46,8 +46,9 @@ DTYPE_MAP = {
     "vae": torch.float32,
 }
 
-# base pipe (t2i/t2v), i2v pipe (ti2v), and which transformer weights are resident
-_state: dict[str, object] = {"base": None, "i2v": None, "active_tf": None}
+# base pipe (t2i/t2v), i2v pipe (ti2v), which transformer weights are resident,
+# and whether the resident transformer is currently torch.compile-wrapped
+_state: dict[str, object] = {"base": None, "i2v": None, "active_tf": None, "compiled_for": None}
 _lock = threading.Lock()
 
 
@@ -125,6 +126,25 @@ def _activate_transformer(which: str):
         if _state["i2v"] is not None:
             _state["i2v"].transformer = tf
         _state["active_tf"] = which
+        _state["compiled_for"] = None  # freshly loaded weights are un-compiled
+
+
+def _ensure_compiled(which: str):
+    """torch.compile the resident transformer (experimental). Falls back to eager on error."""
+    if _state.get("compiled_for") == which:
+        return
+    base = _state["base"]
+    tf = base.transformer
+    try:
+        _log("torch.compile: tracing transformer — the FIRST generation will be slow while it "
+             "compiles; changing resolution/duration may re-trigger it")
+        compiled = torch.compile(tf, mode="default")
+        base.transformer = compiled
+        if _state["i2v"] is not None:
+            _state["i2v"].transformer = compiled
+        _state["compiled_for"] = which
+    except Exception as exc:  # never let compile break generation
+        _log(f"torch.compile failed ({exc}); running eager")
 
 
 def _resolve_prompt(text: str) -> str:
@@ -261,7 +281,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
 
 def generate(
     mode, prompt_text, image, height, width, duration, fps,
-    steps, guidance, shift, seed, negative, batch_cfg, offload,
+    steps, guidance, shift, seed, negative, batch_cfg, offload, compile_tf,
     refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
     progress=gr.Progress(track_tqdm=True),
 ):
@@ -283,6 +303,8 @@ def generate(
 
     # --- base pass (ensure the BASE transformer is resident) ---
     _activate_transformer("base")
+    if compile_tf:
+        _ensure_compiled("base")
     generator = torch.Generator(device=_device()).manual_seed(int(seed))
     call = dict(
         prompt=prompt, negative_prompt=neg, height=height, width=width,
@@ -347,6 +369,8 @@ def generate(
     _log("swapping transformer base -> refiner (~60GB disk load)")
     _ts = time.time()
     _activate_transformer("refiner")
+    if compile_tf:
+        _ensure_compiled("refiner")
     _log(f"refiner transformer resident in {time.time() - _ts:.1f}s")
     progress(0.7, desc=f"Refiner pass ({int(r_w)}x{int(r_h)}, {int(r_steps)} steps)…")
     refined = _run_refiner(
@@ -388,10 +412,17 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
             guidance = gr.Slider(1.0, 10.0, value=3.0, step=0.5, label="Guidance scale")
             shift = gr.Slider(1.0, 12.0, value=3.0, step=0.5, label="Shift")
             seed = gr.Number(value=42, label="Seed", precision=0)
-            batch_cfg = gr.Checkbox(value=False, label="Batch CFG (faster, less-tested here)")
+            batch_cfg = gr.Checkbox(
+                value=True,
+                label="Batch CFG (official default; ~faster, but +VRAM — disable if you OOM)",
+            )
             offload = gr.Checkbox(
                 value=True,
                 label="Offload text-encoder + VAE to CPU (frees ~10GB; recommended)",
+            )
+            compile_tf = gr.Checkbox(
+                value=False,
+                label="torch.compile transformer (experimental; slow 1st run, may not help MoE)",
             )
 
     with gr.Accordion("Two-stage refiner (base → high-res second pass)", open=False):
@@ -421,7 +452,7 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
     run.click(
         generate,
         inputs=[mode, prompt_text, image, height, width, duration, fps,
-                steps, guidance, shift, seed, negative, batch_cfg, offload,
+                steps, guidance, shift, seed, negative, batch_cfg, offload, compile_tf,
                 refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail],
         outputs=[out_image, out_video],
         concurrency_limit=1,  # one generation at a time (single GPU)
