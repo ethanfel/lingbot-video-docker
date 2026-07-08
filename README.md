@@ -59,8 +59,18 @@ minutes) and stays warm in VRAM for subsequent runs. Outputs also land in
 `./work/outputs`.
 
 > The image-to-video pipeline shares the already-loaded weights, so all three
-> modes run without reloading. The refiner is intentionally not wired into the
-> UI (it would need a second ~60GB model — use the CLI `--run_refiner` for that).
+> modes run without reloading.
+
+### Two-stage refiner (base → high-res)
+
+The UI has a **Two-stage refiner** accordion. Enable it (video modes only) and the
+app runs the base pass, then **swaps the ~60GB transformer in place** (base
+`transformer/` → `refiner/`) and runs a high-res second pass that re-encodes the
+base video, renoises to `t_thresh` (0.85), and denoises a few steps at up to
+1080p. Base and refiner **never coexist in VRAM**, so it fits on one 96GB card —
+but each switch is a ~60GB disk read (put `/models` on NVMe if you refine often),
+and 1080p is where you'll hit VRAM limits first (lower the refiner width/height
+if it OOMs). Refined output goes to `./work/outputs/*_refined.mp4`.
 
 ## Run (CLI instead)
 

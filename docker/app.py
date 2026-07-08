@@ -1,14 +1,18 @@
-"""Minimal warm-model Gradio UI for LingBot-Video MoE-30B-A3B.
+"""Warm-model Gradio UI for LingBot-Video MoE-30B-A3B.
 
-Loads the diffusers pipeline ONCE (kept in VRAM) and serves t2i / t2v / ti2v
-requests by reusing the repo's own tested helpers (lingbot_video.runner). The
-image-to-video pipeline shares the already-loaded modules, so it costs no extra
-VRAM.
+Loads the diffusers pipeline ONCE (kept in VRAM) and serves t2i / t2v / ti2v by
+reusing the repo's own tested helpers (lingbot_video.runner). The image-to-video
+pipeline shares the already-loaded modules, so it costs no extra VRAM.
+
+Two-stage (base -> refiner) is supported on a single GPU by SWAPPING only the
+~60GB transformer in place (base `transformer/` <-> `refiner/`) while keeping the
+shared VAE + text-encoder resident. Base and refiner never coexist in VRAM.
 
 Env: MODEL_DIR, OUTPUT_DIR, GRADIO_SERVER_NAME, GRADIO_SERVER_PORT.
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import threading
@@ -19,12 +23,19 @@ import torch
 import gradio as gr
 
 from lingbot_video import runner
-from lingbot_video.utils import caption_from_sample, num_frames_from_duration
+from lingbot_video.utils import (
+    caption_from_sample,
+    num_frames_from_duration,
+    load_refiner_video_tensor,
+    load_first_frame_condition_tensor,
+    prepare_refiner_latent,
+)
 from lingbot_video.pipeline_lingbot_video import (
     DEFAULT_NEGATIVE_PROMPT,
     DEFAULT_NEGATIVE_PROMPT_IMAGE,
 )
 from lingbot_video.pipeline_lingbot_video_i2v import LingBotVideoImageToVideoPipeline
+from lingbot_video.transformer_lingbot_video import LingBotVideoTransformer3DModel
 
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models/lingbot-video-moe-30b-a3b")
 OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "/work/outputs"))
@@ -35,7 +46,8 @@ DTYPE_MAP = {
     "vae": torch.float32,
 }
 
-_state: dict[str, object] = {"base": None, "i2v": None}
+# base pipe (t2i/t2v), i2v pipe (ti2v), and which transformer weights are resident
+_state: dict[str, object] = {"base": None, "i2v": None, "active_tf": None}
 _lock = threading.Lock()
 
 
@@ -59,6 +71,7 @@ def _ensure_base():
             _state["base"] = runner._load_diffusers_pipe(
                 Path(MODEL_DIR), DTYPE_MAP, mode="t2v", transformer_subfolder="transformer"
             )
+            _state["active_tf"] = "base"
     return _state["base"]
 
 
@@ -80,6 +93,36 @@ def _ensure_i2v():
     return _state["i2v"]
 
 
+def _activate_transformer(which: str):
+    """Make `which` ('base'|'refiner') the resident transformer on both pipes.
+
+    Frees the current transformer first so only one ~60GB DiT is ever in VRAM.
+    """
+    base = _ensure_base()
+    if _state["active_tf"] == which:
+        return
+    with _lock:
+        if _state["active_tf"] == which:
+            return
+        subfolder = "transformer" if which == "base" else "refiner"
+        if not (Path(MODEL_DIR) / subfolder).is_dir():
+            raise gr.Error(f"Model has no `{subfolder}/` folder at {MODEL_DIR}.")
+        # drop references from both pipes and free VRAM before loading the next one
+        base.transformer = None
+        if _state["i2v"] is not None:
+            _state["i2v"].transformer = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        tf = LingBotVideoTransformer3DModel.from_pretrained(
+            MODEL_DIR, subfolder=subfolder, torch_dtype=DTYPE_MAP["transformer"]
+        ).to(_device())
+        base.transformer = tf
+        if _state["i2v"] is not None:
+            _state["i2v"].transformer = tf
+        _state["active_tf"] = which
+
+
 def _resolve_prompt(text: str) -> str:
     """Accept either a plain caption or a structured JSON caption (like prompt.json)."""
     text = (text or "").strip()
@@ -97,9 +140,78 @@ def _resolve_prompt(text: str) -> str:
     return text
 
 
+def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w,
+                 r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
+                 seed, fps, batch_cfg):
+    """Second pass: re-encode the base video, renoise to t_thresh, denoise at high res.
+
+    Assumes the *refiner* transformer is already resident on the base pipe.
+    Mirrors lingbot_video.runner's refiner block (single-GPU, no parallel/FSDP).
+    """
+    pipe = _state["base"]
+    device = _device()
+    gen = torch.Generator(device=device).manual_seed(int(seed))
+    vae_tc = getattr(pipe, "vae_scale_factor_temporal", 4)
+
+    lowres_video, meta = load_refiner_video_tensor(
+        str(base_output), int(r_h), int(r_w), sample_fps=int(fps), vae_tc=vae_tc, max_frames=None
+    )
+    first_frame = mode == "ti2v"
+    cond_latent = None
+    with torch.no_grad():
+        x_up = pipe.encode_video_latent(lowres_video, generator=gen)
+        if first_frame:
+            cond_pixels = load_first_frame_condition_tensor(
+                image_path, int(r_h), int(r_w), geometry_height=int(base_h), geometry_width=int(base_w)
+            )
+            clean_x0 = pipe.encode_video_latent(cond_pixels, generator=gen)
+            cond_latent = clean_x0[:, :, 0:1].contiguous()
+            x_up[:, :, 0:1] = cond_latent.to(dtype=x_up.dtype)
+            del cond_pixels, clean_x0
+        noise = torch.randn(x_up.shape, device=device, dtype=x_up.dtype, generator=gen)
+        init_latent = prepare_refiner_latent(x_up, noise, float(r_t_thresh))
+    del lowres_video, x_up, noise
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    null_clone = True  # runner default (refiner_no_null_cond_clone_zero unset)
+    cond_cache = runner._cache_prompt_conditions(
+        pipe, prompt, negative, device=device, null_cond_clone_zero=null_clone
+    )
+    call = dict(
+        prompt=prompt,
+        negative_prompt=negative,
+        height=int(r_h),
+        width=int(r_w),
+        num_frames=int(meta["sample_frame"]),
+        num_inference_steps=int(r_steps),
+        guidance_scale=float(r_guidance),
+        shift=float(r_shift),
+        t_thresh=float(r_t_thresh),
+        refiner_sigma_tail_steps=int(r_sigma_tail),
+        generator=gen,
+        latents=init_latent,
+        output_type="np",
+        batch_cfg=bool(batch_cfg),
+        null_cond_clone_zero=null_clone,
+        offload_vae_during_denoise=False,
+        **runner._condition_call_kwargs(cond_cache, device),
+    )
+    if cond_latent is not None:
+        call["cond_latent"] = cond_latent
+    with torch.no_grad():
+        result = pipe(**call)
+    frames = runner._extract_frames(result)
+    out = OUTPUT_DIR / f"{Path(base_output).stem}_refined.mp4"
+    runner._save_frames(frames, mode, out, int(fps))
+    return str(out)
+
+
 def generate(
     mode, prompt_text, image, height, width, duration, fps,
     steps, guidance, shift, seed, negative, batch_cfg,
+    refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
     progress=gr.Progress(track_tqdm=False),
 ):
     progress(0.0, desc="Loading model (first run loads ~60GB, can take minutes)…")
@@ -108,48 +220,66 @@ def generate(
         DEFAULT_NEGATIVE_PROMPT_IMAGE if mode == "t2i" else DEFAULT_NEGATIVE_PROMPT
     )
     height, width = int(height), int(width)
+    do_refine = bool(refine) and mode != "t2i"
 
     if mode == "t2i":
         num_frames = 1
     else:
         num_frames = num_frames_from_duration(float(duration), int(fps))
 
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    stem = f"{mode}_{int(time.time())}_{int(seed)}"
+
+    # --- base pass (ensure the BASE transformer is resident) ---
+    _activate_transformer("base")
     generator = torch.Generator(device=_device()).manual_seed(int(seed))
     call = dict(
-        prompt=prompt,
-        negative_prompt=neg,
-        height=height,
-        width=width,
-        num_frames=num_frames,
-        num_inference_steps=int(steps),
-        guidance_scale=float(guidance),
-        shift=float(shift),
-        generator=generator,
-        output_type="np",
-        batch_cfg=bool(batch_cfg),
+        prompt=prompt, negative_prompt=neg, height=height, width=width,
+        num_frames=num_frames, num_inference_steps=int(steps),
+        guidance_scale=float(guidance), shift=float(shift),
+        generator=generator, output_type="np", batch_cfg=bool(batch_cfg),
     )
 
+    image_path = None
     if mode == "ti2v":
         pipe = _ensure_i2v()
-        img = image if image is not None else runner._make_default_image(height, width)
-        call["image"] = img.convert("RGB")
+        img = (image if image is not None else runner._make_default_image(height, width)).convert("RGB")
+        image_path = OUTPUT_DIR / f"{stem}_input.png"
+        img.save(image_path)
+        call["image"] = img
     else:
         pipe = _ensure_base()
 
-    progress(0.35, desc=f"Generating ({mode}, {num_frames} frame(s), {steps} steps)…")
+    progress(0.25, desc=f"Base pass ({mode}, {num_frames} frame(s), {steps} steps)…")
     with torch.no_grad():
         result = pipe(**call)
     frames = runner._extract_frames(result)
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    stem = f"{mode}_{int(time.time())}_{int(seed)}"
     if mode == "t2i":
         out = OUTPUT_DIR / f"{stem}.png"
         runner._save_frames(frames, mode, out, int(fps))
         return str(out), None
-    out = OUTPUT_DIR / f"{stem}.mp4"
-    runner._save_frames(frames, mode, out, int(fps))
-    return None, str(out)
+
+    base_out = OUTPUT_DIR / f"{stem}.mp4"
+    runner._save_frames(frames, mode, base_out, int(fps))
+    del result, frames
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if not do_refine:
+        return None, str(base_out)
+
+    # --- refiner pass (swap in the REFINER transformer, ~60GB disk load) ---
+    progress(0.55, desc="Swapping in refiner transformer (~60GB load)…")
+    _activate_transformer("refiner")
+    progress(0.7, desc=f"Refiner pass ({int(r_w)}x{int(r_h)}, {int(r_steps)} steps)…")
+    refined = _run_refiner(
+        base_out, mode, prompt, neg, image_path, height, width,
+        r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
+        seed, fps, batch_cfg,
+    )
+    return None, refined
 
 
 def _toggle_image(mode):
@@ -184,16 +314,36 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
             shift = gr.Slider(1.0, 12.0, value=3.0, step=0.5, label="Shift")
             seed = gr.Number(value=42, label="Seed", precision=0)
             batch_cfg = gr.Checkbox(value=False, label="Batch CFG (faster, less-tested here)")
+
+    with gr.Accordion("Two-stage refiner (base → high-res second pass)", open=False):
+        gr.Markdown(
+            "Runs a second pass that upscales/refines the base video. On a single GPU this "
+            "**swaps in the ~60GB refiner transformer** (a disk load each switch) — base and "
+            "refiner never coexist in VRAM. Video modes only; heavier than the base pass."
+        )
+        refine = gr.Checkbox(value=False, label="Enable refiner (two-stage)")
+        with gr.Row():
+            r_w = gr.Number(value=1920, label="Refiner width", precision=0)
+            r_h = gr.Number(value=1088, label="Refiner height", precision=0)
+        with gr.Row():
+            r_steps = gr.Slider(2, 20, value=8, step=1, label="Refiner steps")
+            r_sigma_tail = gr.Slider(0, 6, value=2, step=1, label="Sigma tail steps")
+        with gr.Row():
+            r_guidance = gr.Slider(1.0, 10.0, value=3.0, step=0.5, label="Refiner guidance")
+            r_shift = gr.Slider(1.0, 12.0, value=3.0, step=0.5, label="Refiner shift")
+        r_t_thresh = gr.Slider(0.5, 0.99, value=0.85, step=0.01, label="t_thresh (renoise level)")
+
     run = gr.Button("Generate", variant="primary")
     with gr.Row():
         out_image = gr.Image(label="Image (t2i)")
-        out_video = gr.Video(label="Video (t2v / ti2v)")
+        out_video = gr.Video(label="Video (t2v / ti2v; refined if enabled)")
 
     mode.change(_toggle_image, inputs=mode, outputs=image)
     run.click(
         generate,
         inputs=[mode, prompt_text, image, height, width, duration, fps,
-                steps, guidance, shift, seed, negative, batch_cfg],
+                steps, guidance, shift, seed, negative, batch_cfg,
+                refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail],
         outputs=[out_image, out_video],
         concurrency_limit=1,  # one generation at a time (single GPU)
     )
