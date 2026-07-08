@@ -9,8 +9,8 @@ set -euo pipefail
 : "${MODEL_DIR:=/models/lingbot-video-moe-30b-a3b}"
 : "${AUTO_DOWNLOAD:=1}"
 : "${FORCE_DOWNLOAD:=0}"
-: "${HF_HUB_ENABLE_HF_TRANSFER:=1}"
-export HF_HUB_ENABLE_HF_TRANSFER
+: "${HF_XET_HIGH_PERFORMANCE:=1}"
+export HF_XET_HIGH_PERFORMANCE
 
 log() { echo "[entrypoint] $*"; }
 
@@ -49,6 +49,10 @@ fi
 
 cmd="${1:-idle}"
 case "$cmd" in
+  ui)
+    log "starting Gradio web UI on port ${GRADIO_SERVER_PORT:-7860} (model loads on first generation)"
+    exec python /opt/ui/app.py
+    ;;
   idle)
     log "READY. model_dir=$MODEL_DIR  outputs=$OUTPUT_DIR"
     log "generate with, e.g.:"

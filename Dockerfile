@@ -50,11 +50,12 @@ WORKDIR /opt/lingbot-video
 RUN grep -vE '^(--extra-index-url|torch==|torchvision==)' requirements.txt > /tmp/req.txt \
     && pip install -r /tmp/req.txt \
     && pip install -e . --no-deps \
-    && pip install "huggingface_hub[hf_transfer]>=0.35" "hf_transfer>=0.1.8"
+    && pip install "huggingface_hub[hf_xet]>=0.35" "gradio>=5,<6"
 
-# ---- helper scripts ----------------------------------------------------------
+# ---- helper scripts + web UI -------------------------------------------------
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/lingbot       /usr/local/bin/lingbot
+COPY docker/app.py        /opt/ui/app.py
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/lingbot
 
 # ---- runtime defaults --------------------------------------------------------
@@ -63,7 +64,7 @@ ENV MODELS_DIR=/models \
     MODEL_DIR=/models/lingbot-video-moe-30b-a3b \
     OUTPUT_DIR=/work/outputs \
     HF_HOME=/models/.hf \
-    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_XET_HIGH_PERFORMANCE=1 \
     AUTO_DOWNLOAD=1 \
     BACKEND=diffusers \
     HEIGHT=480 WIDTH=832 \
@@ -71,9 +72,13 @@ ENV MODELS_DIR=/models \
     DIFFUSERS_ATTN_BACKEND=_native_flash \
     LINGBOT_MOE_PAD_BACKEND=vectorized \
     LINGBOT_MOE_EXPERT_BACKEND=grouped_mm \
+    LINGBOT_QWEN_ATTN_IMPLEMENTATION=sdpa \
+    GRADIO_SERVER_NAME=0.0.0.0 \
+    GRADIO_SERVER_PORT=7860 \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 
+EXPOSE 7860
 VOLUME ["/models", "/work"]
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

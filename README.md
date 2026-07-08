@@ -15,6 +15,8 @@ mounted volume (not baked into the image).
 - The `lingbot_video` diffusers pipeline installed from source.
 - A `lingbot` CLI wrapper that mirrors the upstream single-GPU MoE scripts
   (bf16 transformer/text-encoder, fp32 VAE, batched CFG) with sane defaults.
+- A **warm-model Gradio web UI** (t2i/t2v/ti2v) on port 7860 — loads the model
+  once and keeps it in VRAM.
 - Idempotent auto-download via `hf download` (resumes, skips completed files).
 
 ## Requirements
@@ -43,11 +45,30 @@ docker compose build          # or: docker build -t ghcr.io/ethanfel/lingbot-vid
 > If your driver needs a newer CUDA base, override it:
 > `docker build --build-arg CUDA_TAG=13.3.0-cudnn-runtime-ubuntu24.04 -t ghcr.io/ethanfel/lingbot-video:latest .`
 
-## Run
+## Run (Web UI — default)
 
 ```bash
-docker compose up -d          # starts, auto-downloads the model, then idles
+docker compose up -d          # auto-downloads the model, then serves the web UI
 docker compose logs -f        # watch the ~130GB download progress
+```
+
+Then open **http://<host>:7860**. Pick a mode (t2v / t2i / ti2v), enter a plain
+prompt *or* paste a `prompt.json` caption, set size/duration/steps, and hit
+**Generate**. The ~60GB model loads once on the first generation (takes a few
+minutes) and stays warm in VRAM for subsequent runs. Outputs also land in
+`./work/outputs`.
+
+> The image-to-video pipeline shares the already-loaded weights, so all three
+> modes run without reloading. The refiner is intentionally not wired into the
+> UI (it would need a second ~60GB model — use the CLI `--run_refiner` for that).
+
+## Run (CLI instead)
+
+Set `command: ["idle"]` in `docker-compose.yml` (or pass `idle` as the arg), then:
+
+```bash
+docker compose up -d
+docker compose logs -f        # wait for READY
 ```
 
 Once the log says `READY`, generate:
@@ -93,15 +114,18 @@ volumes:
 | --- | --- |
 | Repository | `ghcr.io/ethanfel/lingbot-video:latest` |
 | Extra Parameters | `--runtime=nvidia` |
-| Post Arguments | `idle` |
+| Post Arguments | `ui` (or `idle` for CLI-only) |
+| WebUI | `http://[IP]:[PORT:7860]/` |
+| Port | `7860` → `7860` |
 | Variable | `NVIDIA_VISIBLE_DEVICES=all` |
 | Variable | `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` |
 | Variable | `AUTO_DOWNLOAD=1` |
 | Path | `/models` → `/mnt/user/appdata/lingbot/models` |
 | Path | `/work` → `/mnt/user/appdata/lingbot/work` |
 
-Then run generations from the unraid **console** (the container's `>_` icon) or
-`docker exec`, exactly as above. There is no web UI — this is a CLI container.
+With `ui`, unraid shows a **WebUI** button that opens the Gradio app on port
+7860. With `idle`, run generations from the unraid **console** (the container's
+`>_` icon) or `docker exec`, exactly as above.
 
 ## Prompts: the structured-caption format
 

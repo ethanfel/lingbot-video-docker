@@ -34,8 +34,11 @@ services:
 
     shm_size: "16gb"
 
-    # Stays alive so you can `docker exec ... lingbot t2v ...`
-    command: ["idle"]
+    # Web UI on http://<host>:7860 (model loads on first generation).
+    # For a CLI-only container instead, set: command: ["idle"]
+    ports:
+      - "7860:7860"
+    command: ["ui"]
 
     # --- Alternative GPU wiring (Compose spec, if `runtime: nvidia` is unset) ---
     # Comment out `runtime: nvidia` above and uncomment this block instead:
