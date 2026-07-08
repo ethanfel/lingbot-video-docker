@@ -22,6 +22,15 @@ from pathlib import Path
 import torch
 import gradio as gr
 
+# torch.compile is lazy (compiles on first forward), so inductor/triton errors
+# surface deep inside the pipeline call. Fall back to eager on any such error
+# instead of crashing the generation.
+try:
+    import torch._dynamo
+    torch._dynamo.config.suppress_errors = True
+except Exception:
+    pass
+
 from lingbot_video import runner
 from lingbot_video.utils import (
     caption_from_sample,

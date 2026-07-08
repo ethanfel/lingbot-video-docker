@@ -52,6 +52,11 @@ RUN grep -vE '^(--extra-index-url|torch==|torchvision==)' requirements.txt > /tm
     && pip install -e . --no-deps \
     && pip install "huggingface_hub[hf_xet]>=0.35" "gradio>=5,<6"
 
+# ---- C toolchain for torch.compile / triton (runtime kernel builds) ----------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential python3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 # ---- helper scripts + web UI -------------------------------------------------
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/lingbot       /usr/local/bin/lingbot
