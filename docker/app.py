@@ -165,32 +165,57 @@ def _resolve_prompt(text: str) -> str:
 
 
 def _encode_conditions(pipe, mode, prompt, negative, image_pil, height, width, device):
-    """Encode text (+ image for ti2v) with the text-encoder on GPU, then park it on CPU.
+    """Encode text (+ image for ti2v) with the text-encoder attached & on GPU.
 
-    Lets the ~40-step denoise run without the ~9GB text-encoder resident. Returns
-    (cond_cache_cpu, image_tensor_cpu_or_None).
+    Returns (cond_cache_cpu, image_tensor_cpu_or_None). The caller is responsible
+    for parking/detaching the text-encoder afterwards via _detach_text_encoder().
     """
     te = getattr(pipe, "text_encoder", None)
     if te is not None:
         te.to(device)
-    try:
-        if mode == "ti2v":
-            return runner._cache_ti2v_prompt_conditions(
-                pipe, prompt, negative, image_pil,
-                height=int(height), width=int(width),
-                device=device, null_cond_clone_zero=False,
-            )  # (cache, pixel_cpu)
-        cache = runner._cache_prompt_conditions(
-            pipe, prompt, negative, device=device, null_cond_clone_zero=False
-        )
-        return cache, None
-    finally:
-        if te is not None:
-            te.to("cpu")
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            _log("offload: text-encoder parked on CPU")
+    if mode == "ti2v":
+        return runner._cache_ti2v_prompt_conditions(
+            pipe, prompt, negative, image_pil,
+            height=int(height), width=int(width),
+            device=device, null_cond_clone_zero=False,
+        )  # (cache, pixel_cpu)
+    cache = runner._cache_prompt_conditions(
+        pipe, prompt, negative, device=device, null_cond_clone_zero=False
+    )
+    return cache, None
+
+
+def _detach_text_encoder():
+    """Move the text-encoder to CPU AND detach it from the pipes.
+
+    Detaching (not just .to('cpu')) is essential: diffusers derives the pipeline's
+    execution device by iterating a *set* of module names (hash-randomized per
+    process), so a CPU text-encoder can non-deterministically make the pipeline
+    think it runs on CPU. Removing it entirely keeps device detection on the GPU
+    transformer/VAE. Returns the module so it can be re-attached later.
+    """
+    base = _state["base"]
+    te = getattr(base, "text_encoder", None)
+    if te is None:
+        return None
+    te.to("cpu")
+    base.text_encoder = None
+    if _state["i2v"] is not None:
+        _state["i2v"].text_encoder = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    _log("offload: text-encoder parked on CPU + detached")
+    return te
+
+
+def _attach_text_encoder(te):
+    """Re-attach a previously detached text-encoder to the pipes (leaves it on CPU)."""
+    if te is None:
+        return
+    _state["base"].text_encoder = te
+    if _state["i2v"] is not None:
+        _state["i2v"].text_encoder = te
 
 
 def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w,
@@ -236,12 +261,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
     cond_cache = runner._cache_prompt_conditions(
         pipe, prompt, negative, device=device, null_cond_clone_zero=null_clone
     )
-    if te is not None and offload:
-        te.to("cpu")
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        _log("offload: text-encoder parked on CPU (refiner)")
+    saved_te = _detach_text_encoder() if offload else None
     call = dict(
         prompt=prompt,
         negative_prompt=negative,
@@ -269,8 +289,11 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
         pass
     _log(f"refiner pass start: {int(r_w)}x{int(r_h)} frames={int(meta['sample_frame'])} steps={int(r_steps)}")
     _t = time.time()
-    with torch.no_grad():
-        result = pipe(**call)
+    try:
+        with torch.no_grad():
+            result = pipe(**call)
+    finally:
+        _attach_text_encoder(saved_te)
     _log(f"refiner pass done in {time.time() - _t:.1f}s")
     frames = runner._extract_frames(result)
     out = OUTPUT_DIR / f"{Path(base_output).stem}_refined.mp4"
@@ -323,8 +346,9 @@ def generate(
     else:
         pipe = _ensure_base()
 
-    # Offload: encode the prompt with the text-encoder, then park it (and the VAE)
-    # on CPU so the denoise runs without them resident (~10GB freed).
+    # Offload: encode the prompt with the text-encoder, then detach+park it (and the
+    # VAE) so the denoise runs without them resident (~10GB freed).
+    saved_te = None
     if offload:
         cond_cache, img_tensor_cpu = _encode_conditions(
             pipe, mode, prompt, neg,
@@ -334,6 +358,7 @@ def generate(
         call["offload_vae_during_denoise"] = True
         if mode == "ti2v" and img_tensor_cpu is not None:
             call["image_tensor"] = img_tensor_cpu.to(_device())
+        saved_te = _detach_text_encoder()
     elif getattr(pipe, "text_encoder", None) is not None:
         pipe.text_encoder.to(_device())
 
@@ -344,8 +369,11 @@ def generate(
         pass
     _log(f"base pass start: {mode} {width}x{height} frames={num_frames} steps={steps} seed={seed}")
     _t0 = time.time()
-    with torch.no_grad():
-        result = pipe(**call)
+    try:
+        with torch.no_grad():
+            result = pipe(**call)
+    finally:
+        _attach_text_encoder(saved_te)  # restore for the next generation / refiner
     _log(f"base pass done in {time.time() - _t0:.1f}s")
     frames = runner._extract_frames(result)
 
@@ -413,8 +441,8 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
             shift = gr.Slider(1.0, 12.0, value=3.0, step=0.5, label="Shift")
             seed = gr.Number(value=42, label="Seed", precision=0)
             batch_cfg = gr.Checkbox(
-                value=True,
-                label="Batch CFG (official default; ~faster, but +VRAM — disable if you OOM)",
+                value=False,
+                label="Batch CFG (~2x faster but ~doubles denoise VRAM — OK for t2i/short, OOMs video on 96GB)",
             )
             offload = gr.Checkbox(
                 value=True,

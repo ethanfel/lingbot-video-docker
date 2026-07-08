@@ -64,8 +64,10 @@ minutes) and stays warm in VRAM for subsequent runs. Outputs also land in
 > for the 1080p refiner pass. Turn it off only if you have headroom and want the
 > last bit of speed.
 
-> **Speed knobs:** **Batch CFG** (on by default) batches the two classifier-free-
-> guidance passes — ~faster but uses more VRAM, so disable it if you OOM.
+> **Speed knobs:** **Batch CFG** (off by default) batches the two classifier-free-
+> guidance passes (~2× faster) but roughly doubles denoise activation memory — fine
+> for t2i / short low-res clips, but it OOMs full video on a 96GB card, so leave it
+> off there.
 > **torch.compile transformer** is experimental: the first run traces (slow) and
 > changing resolution/duration can re-trigger it; it may not help this MoE.
 > **FlashAttention-3 is deliberately not used** — the DiT already runs on
