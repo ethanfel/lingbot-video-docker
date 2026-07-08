@@ -315,7 +315,7 @@ def generate(
     mode, prompt_text, image, height, width, duration, fps,
     steps, guidance, shift, seed, negative, offload, compile_tf,
     refine, r_h, r_w, r_steps, r_guidance, r_shift, r_t_thresh, r_sigma_tail,
-    progress=gr.Progress(track_tqdm=True),
+    progress=gr.Progress(track_tqdm=False),  # True crashes on this pipeline's progress_bar/enumerate use
 ):
     progress(0.0, desc="Loading model (first run loads ~60GB, can take minutes)…")
     prompt = _resolve_prompt(prompt_text)
