@@ -287,7 +287,7 @@ def _run_refiner(base_output, mode, prompt, negative, image_path, base_h, base_w
         output_type="np",
         batch_cfg=False,  # needs FA3 (unavailable on sm_120)
         null_cond_clone_zero=null_clone,
-        offload_vae_during_denoise=bool(offload),
+        # VAE stays resident (see base pass) — its ~0.5GB isn't worth the restore risk.
         **runner._condition_call_kwargs(cond_cache, device),
     )
     if cond_latent is not None:
@@ -364,7 +364,9 @@ def generate(
             (img if mode == "ti2v" else None), height, width, _device(),
         )
         call.update(runner._condition_call_kwargs(cond_cache, _device()))
-        call["offload_vae_during_denoise"] = True
+        # NB: we do NOT offload the VAE — its weights are only ~0.5GB, so parking
+        # it saves nothing meaningful and the pipeline's restore-before-decode is
+        # fragile. Keep it resident. The ~9GB win is the text-encoder detach below.
         if mode == "ti2v" and img_tensor_cpu is not None:
             call["image_tensor"] = img_tensor_cpu.to(_device())
         saved_te = _detach_text_encoder()
@@ -451,7 +453,7 @@ with gr.Blocks(title="LingBot-Video MoE-30B-A3B") as demo:
             seed = gr.Number(value=42, label="Seed", precision=0)
             offload = gr.Checkbox(
                 value=True,
-                label="Offload text-encoder + VAE to CPU (frees ~10GB; recommended)",
+                label="Offload text-encoder to CPU during denoise (frees ~9GB; recommended)",
             )
             compile_tf = gr.Checkbox(
                 value=False,

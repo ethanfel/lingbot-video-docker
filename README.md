@@ -58,11 +58,13 @@ prompt *or* paste a `prompt.json` caption, set size/duration/steps, and hit
 minutes) and stays warm in VRAM for subsequent runs. Outputs also land in
 `./work/outputs`.
 
-> **VRAM:** the base pass can peak near ~90GB. The **"Offload text-encoder + VAE
-> to CPU"** toggle (on by default) encodes the prompt, then parks the ~9GB text
-> encoder + the VAE on CPU during the denoise loop, freeing ~10GB. It's forced on
-> for the 1080p refiner pass. Turn it off only if you have headroom and want the
-> last bit of speed.
+> **VRAM:** the base pass can peak near ~90GB. The **"Offload text-encoder to
+> CPU"** toggle (on by default) encodes the prompt, then **detaches** the ~9GB
+> text encoder and parks it on CPU so the denoise loop runs without it. (The VAE
+> is left resident — its ~0.5GB isn't worth offloading, and the pipeline's
+> restore-before-decode is unreliable.) Detaching, not just `.to("cpu")`, is
+> required so diffusers' device detection stays on the GPU. Forced on for the
+> 1080p refiner pass.
 
 > **Speed knobs:** **torch.compile transformer** is experimental: the first run
 > traces (slow) and changing resolution/duration can re-trigger it; it may not help
